@@ -17,6 +17,7 @@ class DroneSecurityAgent:
         self._dwell_zone: str | None = None
         self._dwell_count = 0
         self._dwell_alerted = False
+        self.low_battery_alerted: bool = False
 
     @staticmethod
     def _is_late_hours(frame: TelemetryFrame) -> bool:
@@ -136,7 +137,7 @@ class DroneSecurityAgent:
                 )
             )
 
-        if frame.battery_pct <= 20:
+        if frame.battery_pct <= 20 and not self.low_battery_alerted:
             alerts.append(
                 self._create_alert(
                     frame,
@@ -150,11 +151,13 @@ class DroneSecurityAgent:
                     ),
                 )
             )
+            self.low_battery_alerted = True
         return alerts
 
     def process_mission(
         self, frames: list[TelemetryFrame], use_vlm: bool = True
     ) -> dict[str, object]:
+        self.low_battery_alerted = False
         analyses = analyze_frames(frames, use_vlm=use_vlm)
         mission_alerts: list[SecurityAlert] = []
         unique_entities: set[str] = set()
