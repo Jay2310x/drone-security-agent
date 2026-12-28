@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 from .indexer import FrameIndexer
+from .perception import _record_model_exhaustion, get_genai_client
 
 
 def _entity_counts(logs: list[dict[str, Any]]) -> Counter[str]:
@@ -36,12 +37,35 @@ def _unique_frames(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _generate_with_gemini(prompt: str) -> str:
-    from google import genai
-
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("QA_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(model=model, contents=prompt)
+    client = get_genai_client(api_key)
+    try:
+        response = client.models.generate_content(model=model, contents=prompt)
+    except Exception as error:
+        _record_model_exhaustion(model, error)
+        status_codes = [
+            getattr(error, "code", None),
+            getattr(error, "status_code", None),
+            getattr(getattr(error, "response", None), "status_code", None),
+        ]
+        details = " ".join(str(value).upper() for value in (*status_codes, error))
+        if not any(
+            code in details
+            for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+        ):
+            raise
+        fallback_model = (
+            os.getenv("VLM_MODEL", "gemini-3.5-flash-lite").strip()
+            or "gemini-3.5-flash-lite"
+        )
+        try:
+            response = client.models.generate_content(
+                model=fallback_model, contents=prompt
+            )
+        except Exception as fallback_error:
+            _record_model_exhaustion(fallback_model, fallback_error)
+            raise
     answer = getattr(response, "text", None)
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("Gemini returned an empty response")

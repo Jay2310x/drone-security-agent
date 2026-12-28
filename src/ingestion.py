@@ -75,11 +75,14 @@ def extract_video_frames(
     frame_number = 0
     try:
         while True:
-            success, image = video.read()
+            success = video.grab()
             if not success:
                 break
             video_seconds = frame_number / video_fps
             if video_seconds + 1e-9 >= next_sample:
+                success, image = video.retrieve()
+                if not success:
+                    break
                 elapsed_seconds = round(video_seconds)
                 image_name = f"frame_{len(frames):06d}.jpg"
                 image_path = destination / image_name

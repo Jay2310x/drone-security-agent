@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from .indexer import FrameIndexer
-from .models import FrameAnalysis, SecurityAlert, TelemetryFrame
+from .models import DetectedObject, FrameAnalysis, SecurityAlert, TelemetryFrame
 from .perception import analyze_frames
 
 
@@ -51,13 +51,10 @@ class DroneSecurityAgent:
             status="OPEN",
         )
 
-    def _evaluate_frame(
-        self, frame: TelemetryFrame, analysis: FrameAnalysis, frame_index: int
+    def _check_repeat_entry(
+        self, frame: TelemetryFrame, entities: list[DetectedObject], frame_index: int
     ) -> list[SecurityAlert]:
         alerts: list[SecurityAlert] = []
-        people = [obj for obj in analysis.objects if obj.label == "person"]
-        entities = [obj for obj in analysis.objects if obj.label in ("vehicle", "person")]
-
         for entity in entities:
             state = self._entity_ledger.setdefault(
                 entity.entity_signature, {"sightings": 0, "last_frame_index": -2}
@@ -85,7 +82,12 @@ class DroneSecurityAgent:
                         )
                     )
             state["last_frame_index"] = frame_index
+        return alerts
 
+    def _check_loitering(
+        self, frame: TelemetryFrame, people: list[DetectedObject]
+    ) -> list[SecurityAlert]:
+        alerts: list[SecurityAlert] = []
         if people:
             if self._dwell_zone == frame.zone:
                 self._dwell_count += 1
@@ -120,7 +122,15 @@ class DroneSecurityAgent:
             self._dwell_zone = None
             self._dwell_count = 0
             self._dwell_alerted = False
+        return alerts
 
+    def _check_visibility_risk(
+        self,
+        frame: TelemetryFrame,
+        analysis: FrameAnalysis,
+        entities: list[DetectedObject],
+    ) -> list[SecurityAlert]:
+        alerts: list[SecurityAlert] = []
         if analysis.visibility_risk == "high" and entities:
             labels = ", ".join(sorted({entity.label for entity in entities}))
             alerts.append(
@@ -136,7 +146,10 @@ class DroneSecurityAgent:
                     ),
                 )
             )
+        return alerts
 
+    def _check_low_battery(self, frame: TelemetryFrame) -> list[SecurityAlert]:
+        alerts: list[SecurityAlert] = []
         if frame.battery_pct <= 20 and not self.low_battery_alerted:
             alerts.append(
                 self._create_alert(
@@ -152,6 +165,17 @@ class DroneSecurityAgent:
                 )
             )
             self.low_battery_alerted = True
+        return alerts
+
+    def _evaluate_frame(
+        self, frame: TelemetryFrame, analysis: FrameAnalysis, frame_index: int
+    ) -> list[SecurityAlert]:
+        people = [obj for obj in analysis.objects if obj.label == "person"]
+        entities = [obj for obj in analysis.objects if obj.label in ("vehicle", "person")]
+        alerts = self._check_repeat_entry(frame, entities, frame_index)
+        alerts.extend(self._check_loitering(frame, people))
+        alerts.extend(self._check_visibility_risk(frame, analysis, entities))
+        alerts.extend(self._check_low_battery(frame))
         return alerts
 
     def process_mission(
