@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .models import DetectedObject, FrameAnalysis, TelemetryFrame
+
+
+def should_skip_frame(
+    frame: TelemetryFrame,
+    prev_image_path: str | None = None,
+    diff_threshold: float = 4.5,
+) -> tuple[bool, float]:
+    """Return whether Tier-1 triage can skip a static or near-identical frame."""
+    if frame.is_static:
+        return True, 0.0
+    if not frame.image_path or not prev_image_path:
+        return False, 0.0
+
+    try:
+        import cv2
+
+        previous = cv2.imread(prev_image_path, cv2.IMREAD_GRAYSCALE)
+        current = cv2.imread(frame.image_path, cv2.IMREAD_GRAYSCALE)
+        if previous is None or current is None:
+            return False, 0.0
+        if previous.shape != current.shape:
+            current = cv2.resize(current, (previous.shape[1], previous.shape[0]))
+        score = float(cv2.absdiff(previous, current).mean())
+        return score < diff_threshold, score
+    except Exception:
+        return False, 0.0
+
+
+def _entity_signature(*parts: str) -> str:
+    value = "_".join(parts).lower()
+    value = re.sub(r"[^a-z0-9]+", "_", value).strip("_")
+    return value or "unknown_entity"
+
+
+def _activity_for(description: str, label: str) -> str:
+    text = description.lower()
+    if "loiter" in text:
+        return "loitering"
+    if any(word in text for word in ("carrying", "holding", "package")) and label == "person":
+        return "carrying_object"
+    if any(word in text for word in ("walk", "pedestrian", "on foot")) and label == "person":
+        return "walking"
+    if any(word in text for word in ("enter", "arriv", "approach")):
+        return "entering"
+    if any(word in text for word in ("exit", "leav", "depart")):
+        return "exiting"
+    if any(word in text for word in ("parked", "stationary")):
+        return "parked"
+    return "parked" if label == "vehicle" else "idle"
+
+
+def _deterministic_objects(description: str) -> list[DetectedObject]:
+    text = description.lower()
+    objects: list[DetectedObject] = []
+    colors = ("black", "blue", "brown", "gray", "grey", "green", "red", "silver", "white", "yellow", "dark")
+    color = next((item for item in colors if re.search(rf"\b{item}\b", text)), None)
+
+    vehicle_patterns: tuple[tuple[str, str], ...] = (
+        (r"\b(?:ford\s*)?f\s?-?\s?150\b", "Ford F150"),
+        (r"\b(?:delivery\s+)?van\b", "delivery van" if "delivery" in text else "van"),
+        (r"\b(?:dark\s+)?suv\b", "SUV"),
+        (r"\bpickup(?:\s+truck)?\b", "pickup truck"),
+        (r"\bsedan\b", "sedan"),
+        (r"\btruck\b", "truck"),
+        (r"\bcar\b", "car"),
+    )
+    matched_vehicle = False
+    for pattern, subtype in vehicle_patterns:
+        if re.search(pattern, text):
+            object_color = "dark" if subtype == "SUV" and "dark" in text else color
+            signature = _entity_signature(*(part for part in (object_color, subtype) if part))
+            objects.append(
+                DetectedObject(
+                    label="vehicle",
+                    color=object_color,
+                    subtype=subtype,
+                    entity_signature=signature,
+                    activity=_activity_for(text, "vehicle"),
+                    confidence=0.78,
+                )
+            )
+            matched_vehicle = True
+    if matched_vehicle and "vehicle" in text and not objects:
+        pass
+
+    if re.search(r"\b(person|man|woman|pedestrian|individual)\b", text):
+        subtype = "person"
+        objects.append(
+            DetectedObject(
+                label="person",
+                color=None,
+                subtype=subtype,
+                entity_signature="person",
+                activity=_activity_for(text, "person"),
+                confidence=0.72,
+            )
+        )
+    if re.search(r"\b(package|parcel|box)\b", text):
+        objects.append(
+            DetectedObject(
+                label="package",
+                color=None,
+                subtype="package",
+                entity_signature="package",
+                activity="idle",
+                confidence=0.7,
+            )
+        )
+    if re.search(r"\b(dog|cat|animal)\b", text):
+        subtype = next((animal for animal in ("dog", "cat") if animal in text), "animal")
+        objects.append(
+            DetectedObject(
+                label="animal",
+                color=None,
+                subtype=subtype,
+                entity_signature=_entity_signature(subtype),
+                activity="walking" if "walk" in text else "idle",
+                confidence=0.65,
+            )
+        )
+    return objects
+
+
+def _fallback_analysis(frame: TelemetryFrame, triage_diff_score: float) -> FrameAnalysis:
+    description = (frame.raw_description or "").strip()
+    objects = _deterministic_objects(description)
+    summary = description or "No notable activity detected."
+    if objects:
+        descriptions = []
+        for detected in objects:
+            name = " ".join(part for part in (detected.color, detected.subtype) if part)
+            descriptions.append(name[:1].upper() + name[1:])
+        subject = " and ".join(descriptions)
+        log_entry = f"{subject} spotted at {frame.zone.replace('_', ' ')}, {frame.timestamp[:5]}."
+    else:
+        log_entry = f"No notable activity at {frame.zone.replace('_', ' ')}, {frame.timestamp[:5]}."
+    visibility_risk = (
+        "high"
+        if frame.altitude_m >= 35.0 and frame.lighting in ("dusk", "night")
+        else "low"
+    )
+    return FrameAnalysis(
+        frame_id=frame.frame_id,
+        timestamp=frame.timestamp,
+        zone=frame.zone,
+        skipped_by_triage=False,
+        triage_diff_score=triage_diff_score,
+        objects=objects,
+        scene_summary=summary,
+        log_entry=log_entry,
+        visibility_risk=visibility_risk,
+    )
+
+
+def _parse_vlm_result(raw: str, batch: list[TelemetryFrame], scores: dict[str, float]) -> list[FrameAnalysis]:
+    parsed: Any = json.loads(raw)
+    if isinstance(parsed, dict):
+        parsed = parsed.get("analyses", parsed.get("frames", [parsed]))
+    if not isinstance(parsed, list):
+        raise ValueError("Gemini response did not contain a JSON array")
+    by_id: dict[str, FrameAnalysis] = {}
+    for item in parsed:
+        analysis = FrameAnalysis.model_validate(item)
+        if analysis.frame_id not in {frame.frame_id for frame in batch}:
+            raise ValueError("Gemini returned an unknown frame_id")
+        analysis.triage_diff_score = scores[analysis.frame_id]
+        by_id[analysis.frame_id] = analysis
+    if len(by_id) != len(batch):
+        raise ValueError("Gemini response omitted one or more frames")
+    return [by_id[frame.frame_id] for frame in batch]
+
+
+def _analyze_vlm_batch(
+    batch: list[TelemetryFrame], scores: dict[str, float], api_key: str, model: str
+) -> list[FrameAnalysis]:
+    from google import genai
+    from google.genai import types
+
+    image_parts: list[Any] = []
+    contexts: list[dict[str, Any]] = []
+    for frame in batch:
+        path = Path(frame.image_path or "")
+        mime_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+        image_parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
+        contexts.append(
+            {
+                "frame_id": frame.frame_id,
+                "timestamp": frame.timestamp,
+                "zone": frame.zone,
+                "altitude_m": frame.altitude_m,
+                "battery_pct": frame.battery_pct,
+                "lighting": frame.lighting,
+                "triage_diff_score": scores[frame.frame_id],
+                "image_order": len(contexts),
+            }
+        )
+    prompt = (
+        "Analyze the attached surveillance images in their listed order. Return ONLY strict JSON "
+        "with an 'analyses' array containing exactly one object per frame. Each object must match "
+        "FrameAnalysis fields: frame_id, timestamp, zone, skipped_by_triage, triage_diff_score, "
+        "objects, scene_summary, log_entry, visibility_risk. Each object in objects must match "
+        "DetectedObject fields: label (vehicle/person/animal/package/unknown), color (string or null), "
+        "subtype, entity_signature (lowercase letters/digits/underscores), activity "
+        "(entering/exiting/parked/walking/loitering/carrying_object/idle), confidence (0..1). "
+        "Do not add fields. Set frame_id/timestamp/zone/diff score exactly from context. "
+        "Frame contexts: "
+        + json.dumps(contexts, separators=(",", ":"))
+    )
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=model,
+        contents=[*image_parts, prompt],
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    response_text = getattr(response, "text", None)
+    if not response_text:
+        raise ValueError("Gemini returned an empty response")
+    return _parse_vlm_result(response_text, batch, scores)
+
+
+def analyze_frames(
+    frames: list[TelemetryFrame], batch_size: int = 5, use_vlm: bool = True
+) -> list[FrameAnalysis]:
+    """Run Tier-1 triage, then batched Gemini analysis or deterministic fallback."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    results: dict[str, FrameAnalysis] = {}
+    scores: dict[str, float] = {}
+    candidates: list[TelemetryFrame] = []
+    previous_image: str | None = None
+    for frame in frames:
+        skipped, score = should_skip_frame(frame, previous_image)
+        scores[frame.frame_id] = score
+        if frame.image_path:
+            previous_image = frame.image_path
+        if skipped:
+            results[frame.frame_id] = FrameAnalysis(
+                frame_id=frame.frame_id,
+                timestamp=frame.timestamp,
+                zone=frame.zone,
+                skipped_by_triage=True,
+                triage_diff_score=score,
+                objects=[],
+                scene_summary="Static scene — skipped by Tier-1 triage",
+                log_entry="",
+                visibility_risk="low",
+            )
+        else:
+            candidates.append(frame)
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("VLM_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    vlm_candidates = [
+        frame
+        for frame in candidates
+        if use_vlm and api_key and frame.image_path and frame.source_mode == "video"
+    ]
+    for frame in candidates:
+        if frame not in vlm_candidates:
+            results[frame.frame_id] = _fallback_analysis(frame, scores[frame.frame_id])
+
+    for offset in range(0, len(vlm_candidates), batch_size):
+        batch = vlm_candidates[offset : offset + batch_size]
+        try:
+            analyses = _analyze_vlm_batch(batch, scores, api_key, model)
+        except Exception:
+            analyses = [_fallback_analysis(frame, scores[frame.frame_id]) for frame in batch]
+        results.update((analysis.frame_id, analysis) for analysis in analyses)
+
+    return [results[frame.frame_id] for frame in frames]
