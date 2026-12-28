@@ -12,6 +12,12 @@ from dotenv import load_dotenv
 from src.agent_brain import DroneSecurityAgent
 from src.indexer import FrameIndexer
 from src.ingestion import create_injected_frame, extract_video_frames, load_simulated_patrol
+
+try:
+    from src.perception import _EXHAUSTED_MODELS
+except ImportError:
+    _EXHAUSTED_MODELS: set[str] = set()
+
 from src.qa_engine import answer_followup, generate_mission_summary
 
 
@@ -41,6 +47,7 @@ def init_session() -> None:
         "indexer": None,
         "agent": None,
         "alerts": [],
+        "qa_result": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -181,7 +188,8 @@ if not st.session_state.mission_run:
 logs = indexer.get_all_logs() if indexer else []
 alerts = st.session_state.alerts
 
-critical_count = sum(str(a.get("severity")) == "CRITICAL" for a in alerts)
+critical_alerts = sum(str(a.get("severity")) == "CRITICAL" for a in alerts)
+total_alerts = len(alerts)
 metric_total = int(stats.get("total_frames", len(logs)))
 metric_saved = float(stats.get("compute_saved_pct", 0.0))
 metric_entities = len(stats.get("unique_entities", []))
@@ -189,8 +197,17 @@ metric_entities = len(stats.get("unique_entities", []))
 kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 kpi1.metric("Frames Processed", f"{metric_total}")
 kpi2.metric("Triage Compute Saved", f"{metric_saved:.1f}%")
-kpi3.metric("Active Alerts", f"{critical_count} Critical / {len(alerts)} Total")
+kpi3.metric(
+    label="Active Alerts (Crit / Total)",
+    value=f"{critical_alerts} / {total_alerts}",
+)
 kpi4.metric("Unique Entities Tracked", f"{metric_entities}")
+
+if _EXHAUSTED_MODELS:
+    limited_models = ", ".join(sorted(_EXHAUSTED_MODELS))
+    st.warning(
+        f"Daily quota reached for {limited_models}; automatic failover/fallback is active."
+    )
 
 summary = generate_mission_summary(indexer, stats, use_llm=live_enabled)
 st.markdown(f'<div class="mission-banner"><b>One-Sentence Mission Summary</b><br>{summary}</div>', unsafe_allow_html=True)
@@ -293,7 +310,10 @@ with forensic_tab:
         start_time=start_time.strip() or None,
         end_time=end_time.strip() or None,
     )
-    st.dataframe(pd.DataFrame(structured), use_container_width=True, hide_index=True)
+    forensic_display = pd.DataFrame(structured).drop(
+        columns=["image_path"], errors="ignore"
+    )
+    st.dataframe(forensic_display, use_container_width=True, hide_index=True)
 
     st.subheader("Natural-Language Semantic Search")
     semantic_query = st.text_input("Search indexed frames", placeholder='show all blue truck events')
@@ -315,16 +335,37 @@ with qa_tab:
         "What happened at the main gate after midnight and what did the drone recommend?",
     ]
     bp1, bp2, bp3 = st.columns(3)
+    preset_selected = False
     if bp1.button(presets[0], use_container_width=True):
         st.session_state.qa_question = presets[0]
+        preset_selected = True
     if bp2.button(presets[1], use_container_width=True):
         st.session_state.qa_question = presets[1]
+        preset_selected = True
     if bp3.button(presets[2], use_container_width=True):
         st.session_state.qa_question = presets[2]
+        preset_selected = True
 
-    question = st.text_input("Ask the mission analyst", key="qa_question", placeholder="What happened near the north perimeter?")
-    if question:
-        result = answer_followup(question, indexer, use_llm=live_enabled)
+    with st.form("analyst_qa_form", border=False):
+        input_column, submit_column = st.columns([5, 1], vertical_alignment="bottom")
+        with input_column:
+            question = st.text_input(
+                "Ask the mission analyst",
+                key="qa_question",
+                placeholder="What happened near the north perimeter?",
+            )
+        with submit_column:
+            submitted = st.form_submit_button(
+                "Ask", type="primary", width="stretch"
+            )
+
+    if (submitted or preset_selected) and question.strip():
+        st.session_state.qa_result = answer_followup(
+            question, indexer, use_llm=live_enabled
+        )
+
+    result = st.session_state.qa_result
+    if result:
         st.markdown("### Answer")
         st.write(result["answer"])
         if result["citations"]:
