@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
+import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from .models import DetectedObject, FrameAnalysis, TelemetryFrame
+
+logger = logging.getLogger(__name__)
 
 
 def should_skip_frame(
@@ -130,10 +136,14 @@ def _deterministic_objects(description: str) -> list[DetectedObject]:
     return objects
 
 
-def _fallback_analysis(frame: TelemetryFrame, triage_diff_score: float) -> FrameAnalysis:
+def _fallback_analysis(
+    frame: TelemetryFrame, triage_diff_score: float, error_code: str | None = None
+) -> FrameAnalysis:
     description = (frame.raw_description or "").strip()
     objects = _deterministic_objects(description)
     summary = description or "No notable activity detected."
+    if error_code:
+        summary = f"VLM fallback ({error_code})" + (f": {summary}" if description else "")
     if objects:
         descriptions = []
         for detected in objects:
@@ -162,6 +172,8 @@ def _fallback_analysis(frame: TelemetryFrame, triage_diff_score: float) -> Frame
 
 
 def _parse_vlm_result(raw: str, batch: list[TelemetryFrame], scores: dict[str, float]) -> list[FrameAnalysis]:
+    raw = re.sub(r"^\s*```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```\s*$", "", raw)
     parsed: Any = json.loads(raw)
     if isinstance(parsed, dict):
         parsed = parsed.get("analyses", parsed.get("frames", [parsed]))
@@ -169,6 +181,44 @@ def _parse_vlm_result(raw: str, batch: list[TelemetryFrame], scores: dict[str, f
         raise ValueError("Gemini response did not contain a JSON array")
     by_id: dict[str, FrameAnalysis] = {}
     for item in parsed:
+        if isinstance(item, dict) and isinstance(item.get("objects"), list):
+            for detected in item["objects"]:
+                if not isinstance(detected, dict):
+                    continue
+                label = detected.get("label")
+                if isinstance(label, str):
+                    label = label.lower()
+                if label not in {"vehicle", "person", "animal", "package", "unknown"}:
+                    detected["label"] = "vehicle"
+                elif label is not None:
+                    detected["label"] = label
+
+                activity = detected.get("activity")
+                if isinstance(activity, str):
+                    activity = activity.lower()
+                if activity not in {
+                    "entering",
+                    "exiting",
+                    "parked",
+                    "walking",
+                    "loitering",
+                    "carrying_object",
+                    "idle",
+                }:
+                    detected["activity"] = "idle"
+                elif activity is not None:
+                    detected["activity"] = activity
+
+                confidence = detected.get("confidence")
+                if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+                    confidence = float(confidence)
+                    detected["confidence"] = (
+                        max(0.0, min(1.0, confidence)) if math.isfinite(confidence) else 0.0
+                    )
+
+                if not detected.get("entity_signature"):
+                    signature_source = detected.get("subtype") or detected.get("label") or "unknown_entity"
+                    detected["entity_signature"] = _entity_signature(str(signature_source))
         analysis = FrameAnalysis.model_validate(item)
         if analysis.frame_id not in {frame.frame_id for frame in batch}:
             raise ValueError("Gemini returned an unknown frame_id")
@@ -189,8 +239,16 @@ def _analyze_vlm_batch(
     contexts: list[dict[str, Any]] = []
     for frame in batch:
         path = Path(frame.image_path or "")
-        mime_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-        image_parts.append(types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type))
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            if image.width > 768:
+                height = round(image.height * 768 / image.width)
+                image = image.resize((768, height))
+            encoded = BytesIO()
+            image.save(encoded, format="JPEG", quality=80)
+        image_parts.append(types.Part.from_bytes(data=encoded.getvalue(), mime_type="image/jpeg"))
         contexts.append(
             {
                 "frame_id": frame.frame_id,
@@ -227,8 +285,30 @@ def _analyze_vlm_batch(
     return _parse_vlm_result(response_text, batch, scores)
 
 
+def _is_transient_vlm_error(error: Exception) -> bool:
+    status_codes = [
+        getattr(error, "code", None),
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ]
+    return any(str(code) in {"429", "503"} for code in status_codes)
+
+
+def _analyze_vlm_frame(
+    frame: TelemetryFrame, scores: dict[str, float], api_key: str, model: str
+) -> FrameAnalysis:
+    try:
+        return _analyze_vlm_batch([frame], scores, api_key, model)[0]
+    except Exception as error:
+        if not _is_transient_vlm_error(error):
+            raise
+        logger.warning("Transient VLM error for frame %s; retrying once: %s", frame.frame_id, error)
+        time.sleep(1)
+        return _analyze_vlm_batch([frame], scores, api_key, model)[0]
+
+
 def analyze_frames(
-    frames: list[TelemetryFrame], batch_size: int = 5, use_vlm: bool = True
+    frames: list[TelemetryFrame], batch_size: int = 2, use_vlm: bool = True
 ) -> list[FrameAnalysis]:
     """Run Tier-1 triage, then batched Gemini analysis or deterministic fallback."""
     if batch_size < 1:
@@ -273,8 +353,22 @@ def analyze_frames(
         batch = vlm_candidates[offset : offset + batch_size]
         try:
             analyses = _analyze_vlm_batch(batch, scores, api_key, model)
-        except Exception:
-            analyses = [_fallback_analysis(frame, scores[frame.frame_id]) for frame in batch]
+        except Exception as error:
+            logger.warning(
+                "VLM batch failed for %d frame(s); retrying individually: %s",
+                len(batch),
+                error,
+            )
+            analyses = []
+            for frame in batch:
+                try:
+                    analyses.append(_analyze_vlm_frame(frame, scores, api_key, model))
+                except Exception as frame_error:
+                    error_code = type(frame_error).__name__
+                    logger.warning("VLM fallback for frame %s: %s", frame.frame_id, frame_error)
+                    analyses.append(
+                        _fallback_analysis(frame, scores[frame.frame_id], error_code)
+                    )
         results.update((analysis.frame_id, analysis) for analysis in analyses)
 
     return [results[frame.frame_id] for frame in frames]
