@@ -101,6 +101,26 @@ with st.sidebar:
         battery = st.slider("Battery (%)", 0, 100, 80)
         inject_clicked = st.button("Inject Event", use_container_width=True)
 
+    st.divider()
+    st.markdown(
+        """
+        <div style="background:#131922;border:1px solid #263040;border-radius:8px;padding:12px 14px;line-height:1.55;">
+            <div style="color:#E5A00D;font-size:0.72rem;font-weight:700;letter-spacing:0.12em;">BUILT BY</div>
+            <div style="color:#f4f6f8;font-weight:600;margin:2px 0 6px;">Jay C. Suryawanshi</div>
+            <div style="font-size:0.85rem;">
+                <a href="https://github.com/Jay2310x" target="_blank" rel="noopener noreferrer" style="color:#E5A00D;text-decoration:none;">GitHub</a>
+                <span style="color:#687386;"> · </span>
+                <a href="https://www.linkedin.com/in/jay-suryawanshi/" target="_blank" rel="noopener noreferrer" style="color:#E5A00D;text-decoration:none;">LinkedIn</a>
+            </div>
+            <div style="color:#c4cbd5;font-size:0.82rem;margin-top:6px;">+91 8767318622</div>
+            <div style="font-size:0.82rem;">
+                <a href="mailto:jcsurya2002@gmail.com" style="color:#E5A00D;text-decoration:none;">jcsurya2002@gmail.com</a>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
 
 def run_mission() -> None:
     indexer = FrameIndexer(str(ROOT / "data" / "drone_index.db"))
